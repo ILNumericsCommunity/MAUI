@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Exercise the actual panel against MAUI's platform-neutral assemblies without a native window. -->
+    <Compile Include="../MAUI/Panel.cs" Link="Panel.cs" />
+    <Compile Include="../MAUI/Services/IModifierKeyService.cs" Link="IModifierKeyService.cs" />
+    <PackageReference Include="ILNumerics.Drawing" Version="7.4.77" />
+    <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.31" />
+    <PackageReference Include="SkiaSharp.Views.Maui.Controls" Version="3.119.1" />
+  </ItemGroup>
+</Project>

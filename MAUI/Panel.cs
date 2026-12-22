@@ -28,8 +28,7 @@ public sealed class Panel : SKCanvasView, IDriver
 
     private IModifierKeyService? _modifierKeyService;
 
-    private volatile bool _resizePending = true;
-    private SKBitmap? _reusableBitmap;
+    private double _renderScaling = 1;
 
     static Panel()
     {
@@ -55,8 +54,6 @@ public sealed class Panel : SKCanvasView, IDriver
         var doubleTabRecognizer = new TapGestureRecognizer { NumberOfTapsRequired = 2 };
         doubleTabRecognizer.Tapped += (_, a) => OnDoubleTapped(a);
         GestureRecognizers.Add(doubleTabRecognizer);
-
-        SizeChanged += OnSizeChanged;
 
         EnableTouchEvents = true;
     }
@@ -146,7 +143,7 @@ public sealed class Panel : SKCanvasView, IDriver
     /// <inheritdoc />
     public Scene GetCurrentScene(long ms = 0) => _driver.GetCurrentScene(ms);
 
-    /// <inheritdoc />
+    /// <summary>Pick a scene object at physical back-buffer pixel coordinates.</summary>
     public int? PickAt(Point screenCoords, long timeMs) => _driver.PickAt(screenCoords, timeMs);
 
     /// <inheritdoc />
@@ -172,6 +169,8 @@ public sealed class Panel : SKCanvasView, IDriver
 
     private void OnBeginRenderFrame(RenderParameter parameter)
     {
+        // Native text and frame subscribers share the same physical-pixel scale.
+        parameter.DPIScaling = _renderScaling;
         BeginRenderFrame?.Invoke(this, new RenderEventArgs(parameter));
     }
 
@@ -192,69 +191,42 @@ public sealed class Panel : SKCanvasView, IDriver
     {
         base.OnPaintSurface(e);
 
-        var canvas = e.Surface.Canvas;
-        var bounds = canvas.LocalClipBounds;
+        // RawInfo is the physical surface even when IgnorePixelScaling is enabled.
+        // Recheck every frame: density can change without a logical SizeChanged event.
+        var raw = e.RawInfo;
+        if (raw.Width <= 0 || raw.Height <= 0 || e.Info.Width <= 0 || e.Info.Height <= 0)
+            return;
 
-        // Handle pending resize: update driver size (also updates back buffer size)
-        if (_resizePending && bounds.Width > 0 && bounds.Height > 0)
-        {
-            _resizePending = false;
-            _driver.Size = new System.Drawing.Size((int) bounds.Width, (int) bounds.Height);
-        }
+        _renderScaling = double.IsFinite(Width) && Width > 0 ? raw.Width / Width
+            : double.IsFinite(Height) && Height > 0 ? raw.Height / Height : 1;
+        var size = new System.Drawing.Size(raw.Width, raw.Height);
+        if (_driver.Size != size)
+            _driver.Size = size;
 
-        // Render using 'GDI' driver (now also works on non-Windows platforms)
         _driver.Configure();
         _driver.Render();
 
+        var canvas = e.Surface.Canvas;
         canvas.Clear();
-
-        // Install back buffer pixels into SKBitmap and draw it on the canvas
-        if (_driver.BackBuffer is CommonBackBuffer backBuffer)
-        {
-            Array<int> pixelBuffer = backBuffer.PixelBuffer;
-            var width = backBuffer.Size.Width;
-            var height = backBuffer.Size.Height;
-
-            // Reuse bitmap if size matches, otherwise create new one
-            if (_reusableBitmap is null || _reusableBitmap.Width != width || _reusableBitmap.Height != height)
-            {
-                _reusableBitmap?.Dispose();
-                _reusableBitmap = new SKBitmap(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
-            }
-
-            _reusableBitmap.InstallPixels(_reusableBitmap.Info, pixelBuffer.GetHostPointerForRead(), _reusableBitmap.RowBytes);
-            canvas.DrawBitmap(_reusableBitmap, bounds);
-        }
-        else
+        if (_driver.BackBuffer is not CommonBackBuffer backBuffer)
             throw new InvalidOperationException($"BackBuffer is not of type {nameof(CommonBackBuffer)}.");
-    }
 
-    #endregion
+        Array<int> pixelBuffer = backBuffer.PixelBuffer;
+        var info = new SKImageInfo(size.Width, size.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+        // Wrap borrowed pixels only for this draw; never retain them across buffer resizes.
+        using var bitmap = new SKBitmap();
+        if (!bitmap.InstallPixels(info, pixelBuffer.GetHostPointerForRead(), info.RowBytes))
+            throw new InvalidOperationException("Could not access the ILNumerics back buffer.");
 
-    #region SizeChanged handling
-
-    private void OnSizeChanged(object? sender, EventArgs e)
-    {
-        // Mark a resize for next paint
-        _resizePending = true;
+        // Info describes canvas coordinates, RawInfo describes physical pixels. An explicit
+        // full destination keeps partial repaint clips from stretching/cropping the scene.
+        canvas.DrawBitmap(bitmap, new SKRect(0, 0, size.Width, size.Height),
+            new SKRect(0, 0, e.Info.Width, e.Info.Height));
     }
 
     #endregion
 
     #region Overrides of VisualElement
-
-    /// <inheritdoc />
-    protected override void OnHandlerChanging(HandlerChangingEventArgs args)
-    {
-        base.OnHandlerChanging(args);
-
-        // Clean up resources when the handler is being removed
-        if (args.NewHandler is null)
-        {
-            _reusableBitmap?.Dispose();
-            _reusableBitmap = null;
-        }
-    }
 
     /// <inheritdoc />
     protected override void OnHandlerChanged()
@@ -304,12 +276,12 @@ public sealed class Panel : SKCanvasView, IDriver
 
     private void OnTapped(TappedEventArgs e)
     {
-        _inputController.OnMouseClick(TappedMouseEvent(e, 1, CanvasSize, _clock.TimeMilliseconds));
+        _inputController.OnMouseClick(TappedMouseEvent(e, 1, _clock.TimeMilliseconds));
     }
 
     private void OnDoubleTapped(TappedEventArgs e)
     {
-        _inputController.OnMouseDoubleClick(TappedMouseEvent(e, 2, CanvasSize, _clock.TimeMilliseconds));
+        _inputController.OnMouseDoubleClick(TappedMouseEvent(e, 2, _clock.TimeMilliseconds));
     }
 
     #endregion
@@ -319,11 +291,8 @@ public sealed class Panel : SKCanvasView, IDriver
     private MouseEventArgs PointerEvent(SKTouchEventArgs args, SKSize rect, long timeMS)
     {
         var point = args.Location;
-        var location = new Point((int) point.X, (int) point.Y);
-
-        var x = point.X / rect.Width;
-        var y = point.Y / rect.Height;
-        var locationF = new PointF(x, y);
+        var locationF = NormalizePosition(point.X, point.Y, rect.Width, rect.Height);
+        var location = ToPhysicalPosition(locationF);
 
         var shift = _modifierKeyService?.IsKeyDown(ModifierKeys.Shift) ?? false;
         var alt = _modifierKeyService?.IsKeyDown(ModifierKeys.Alt) ?? false;
@@ -340,21 +309,14 @@ public sealed class Panel : SKCanvasView, IDriver
         return new MouseEventArgs(locationF, location, shift, alt, ctrl) { TimeMS = timeMS, Button = buttons, Delta = args.WheelDelta };
     }
 
-    private MouseEventArgs TappedMouseEvent(TappedEventArgs args, int clickCount, SKSize rect, long timeMS)
+    private MouseEventArgs TappedMouseEvent(TappedEventArgs args, int clickCount, long timeMS)
     {
         var point = args.GetPosition(this) ?? Microsoft.Maui.Graphics.Point.Zero;
 
-        // GetPosition() returns logical (device-independent) pixels, but CanvasSize is in physical pixels.
-        // Scale the logical position by the display density to convert to physical pixels.
-        var density = (float) (rect.Width / Width);
-        var physicalX = (float) (point.X * density);
-        var physicalY = (float) (point.Y * density);
-
-        var location = new Point((int) physicalX, (int) physicalY);
-
-        var x = physicalX / rect.Width;
-        var y = physicalY / rect.Height;
-        var locationF = new PointF(x, y);
+        // MAUI taps use logical coordinates; Skia touch events use CanvasSize units.
+        // Normalize each in its own coordinate system, then convert exactly once.
+        var locationF = NormalizePosition(point.X, point.Y, Width, Height);
+        var location = ToPhysicalPosition(locationF);
 
         var shift = _modifierKeyService?.IsKeyDown(ModifierKeys.Shift) ?? false;
         var alt = _modifierKeyService?.IsKeyDown(ModifierKeys.Alt) ?? false;
@@ -362,6 +324,18 @@ public sealed class Panel : SKCanvasView, IDriver
 
         return new MouseEventArgs(locationF, location, shift, alt, ctrl) { TimeMS = timeMS, Button = MouseButtons.Left, Clicks = clickCount };
     }
+
+    private static PointF NormalizePosition(double x, double y, double width, double height)
+    {
+        if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width)
+            || !double.IsFinite(height) || width <= 0 || height <= 0)
+            return PointF.Empty;
+        return new PointF((float)(x / width), (float)(y / height));
+    }
+
+    private Point ToPhysicalPosition(PointF normalized) =>
+        new((int)Math.Round(normalized.X * _driver.Size.Width),
+            (int)Math.Round(normalized.Y * _driver.Size.Height));
 
     #endregion
 }
